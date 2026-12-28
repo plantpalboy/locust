@@ -2655,6 +2655,49 @@ class TestMasterRunner(LocustRunnerTestCase):
             self.assertEqual(STATE_STOPPED, master.state, "All workers went missing but test didn't stop.")
 
     @mock.patch("locust.runners.HEARTBEAT_INTERVAL", new=0.1)
+    def test_headless_master_quits_when_last_worker_goes_missing(self):
+        class TestUser(User):
+            @task
+            def my_task(self):
+                gevent.sleep(600)
+
+        with (
+            mock.patch("locust.rpc.rpc.Server", mocked_rpc()) as server,
+            patch_env("LOCUST_WAIT_FOR_WORKERS_REPORT_AFTER_RAMP_UP", "0.1"),
+        ):
+            self.environment.parsed_options = get_parser().parse_args(["--headless"])
+            master = self.get_runner(user_classes=[TestUser])
+            server.mocked_send(Message("client_ready", __version__, "fake_client1"))
+            master.start(1, 1)
+            server.mocked_send(Message("spawning", None, "fake_client1"))
+            sleep(0.2)
+
+            deadline = time.time() + 5
+            while any(not g.dead for g in master.greenlet.greenlets) and time.time() < deadline:
+                sleep(0.05)
+
+            self.assertTrue(
+                all(g.dead for g in master.greenlet.greenlets),
+                "Headless master did not quit when the last worker went missing.",
+            )
+            self.assertEqual(0, master.worker_count)
+
+    def test_headless_master_waits_for_expected_workers_before_quitting(self):
+        with mock.patch("locust.rpc.rpc.Server", mocked_rpc()) as server:
+            self.environment.parsed_options = get_parser().parse_args(["--headless", "--expect-workers", "2"])
+            master = self.get_runner()
+            server.mocked_send(Message("client_ready", __version__, "fake_client1"))
+            sleep(0.1)
+            server.mocked_send(Message("quit", None, "fake_client1"))
+            sleep(0.7)  # quit() waits 0.5s for final stats before killing the greenlets
+
+            self.assertTrue(
+                any(not g.dead for g in master.greenlet.greenlets),
+                "Headless master quit while waiting for expected workers.",
+            )
+            master.quit()
+
+    @mock.patch("locust.runners.HEARTBEAT_INTERVAL", new=0.1)
     @mock.patch("locust.runners.HEARTBEAT_DEAD_INTERNAL", new=-3)
     def test_worker_missing_after_heartbeat_dead_interval(self):
         class TestUser(User):
